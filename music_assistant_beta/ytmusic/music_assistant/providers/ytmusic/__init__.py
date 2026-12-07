@@ -6,6 +6,7 @@ import asyncio
 import gettext
 import importlib
 import logging
+import re
 import secrets
 import sys
 import time
@@ -1911,4 +1912,5 @@ async def _no_results() -> list[dict[str, Any]]:
 
 def _version_parts(version: str) -> list[int]:
     """Return the numeric parts of a yt-dlp version."""
-    return [int(part) for part in version.split(".")]
+    # nightly builds append a suffix such as "003813dev" to a numeric part
+    return [int(match.group()) for part in version.split(".") if (match := re.match(r"\d+", part))]
