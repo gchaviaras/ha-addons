@@ -1565,17 +1565,19 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         """Figure out the stream URL to use and return the highest quality."""
         youtube_args: dict[str, list[str]] = {
             "skip": ["translated_subs", "dash"],
-            "player_client": ["web_music"],
+            "player_client": ["tv_samsung"],
         }
-        # Login checks and brand accounts need the webpage and config that fast skips.
-        # Premium web_music formats stream without a GVS PO token; missing_pot keeps them.
+        # tv_samsung serves formats that play without Premium, while web_music hands out
+        # URLs googlevideo rejects for free accounts. It needs the player config, so the
+        # fast profile skips only the webpage and initial data.
+        # The streamed formats work without a GVS PO token; missing_pot keeps them.
         if (
             self.config.get_value(CONF_STREAM_PROFILE) == STREAM_PROFILE_FAST
             and not require_login
             and self._yt_user is None
         ):
             youtube_args |= {
-                "player_skip": ["webpage", "configs", "initial_data"],
+                "player_skip": ["webpage", "initial_data"],
                 "fetch_pot": ["never"],
                 "formats": ["missing_pot"],
             }
