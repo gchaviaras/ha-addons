@@ -9,6 +9,7 @@ import logging
 import re
 import secrets
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import AsyncGenerator, Iterable, Sequence
@@ -1563,79 +1564,132 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         self, item_id: str, *, require_login: bool = False
     ) -> dict[str, Any]:
         """Figure out the stream URL to use and return the highest quality."""
-        youtube_args: dict[str, list[str]] = {
-            "skip": ["translated_subs", "dash"],
-            "player_client": ["tv_samsung"],
-        }
-        # tv_samsung serves formats that play without Premium, while web_music hands out
-        # URLs googlevideo rejects for free accounts. It needs the player config, so the
-        # fast profile skips only the webpage and initial data.
-        # The streamed formats work without a GVS PO token; missing_pot keeps them.
-        if (
-            self.config.get_value(CONF_STREAM_PROFILE) == STREAM_PROFILE_FAST
-            and not require_login
-            and self._yt_user is None
-        ):
-            youtube_args |= {
-                "player_skip": ["webpage", "initial_data"],
-                "fetch_pot": ["never"],
-                "formats": ["missing_pot"],
-            }
 
         def _extract_best_stream_url_format() -> tuple[dict[str, Any], dict[str, str]]:
             if self._yt_dlp_module is None:
                 self._yt_dlp_module = importlib.import_module("yt_dlp")
             yt_dlp = self._yt_dlp_module
             url = f"{YTM_DOMAIN}/watch?v={item_id}"
-            ydl_opts = {
-                "quiet": self.logger.level > logging.DEBUG,
-                "verbose": self.logger.level == VERBOSE_LOG_LEVEL,
-                "cookiefile": StringIO(self._netscape_cookie),
-                # This enforces a player client and skips unnecessary scraping to increase speed
-                "extractor_args": {
-                    "youtubepot-bgutilhttp": {
-                        "base_url": [self._po_token_server_url],
+            fast = (
+                self.config.get_value(CONF_STREAM_PROFILE) == STREAM_PROFILE_FAST
+                and not require_login
+                and self._yt_user is None
+            )
+
+            def _try_extract(player_client: str) -> tuple[dict[str, Any], dict[str, str]]:
+                youtube_args: dict[str, list[str]] = {
+                    "skip": ["translated_subs", "dash"],
+                    "player_client": [player_client],
+                }
+                if player_client == "web_music":
+                    # Premium web_music formats stream without a GVS PO token;
+                    # missing_pot keeps them.
+                    if fast:
+                        youtube_args |= {
+                            "player_skip": ["webpage", "configs", "initial_data"],
+                            "fetch_pot": ["never"],
+                            "formats": ["missing_pot"],
+                        }
+                else:
+                    # tv_samsung needs the player config; only webpage/initial data can be skipped.
+                    if fast:
+                        youtube_args |= {
+                            "player_skip": ["webpage", "initial_data"],
+                            "fetch_pot": ["never"],
+                            "formats": ["missing_pot"],
+                        }
+                ydl_opts = {
+                    "quiet": self.logger.level > logging.DEBUG,
+                    "verbose": self.logger.level == VERBOSE_LOG_LEVEL,
+                    "cookiefile": StringIO(self._netscape_cookie),
+                    # This enforces a player client and skips unnecessary scraping to increase speed
+                    "extractor_args": {
+                        "youtubepot-bgutilhttp": {
+                            "base_url": [self._po_token_server_url],
+                        },
+                        "youtube": youtube_args,
                     },
-                    "youtube": youtube_args,
-                },
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                had_login = _has_login_cookie(ydl.cookiejar)
-                sent = {cookie.name: cookie.value for cookie in ydl.cookiejar}
-                try:
-                    info = ydl.extract_info(url, download=False)
-                except yt_dlp.utils.DownloadError as err:
-                    raise UnplayableMediaError(err) from err
-                # YouTube clears LOGIN_INFO when it invalidates the session, which is how
-                # yt-dlp detects rotated cookies
-                if require_login and had_login and not _has_login_cookie(ydl.cookiejar):
-                    raise LoginFailed(
-                        "Your YouTube Music cookies have expired. "
-                        "Please reconfigure this provider with fresh cookies, "
-                        "and close the browser window you exported them from right away.",
-                        translation_key="cookies_expired",
-                        translation_owner=self.translation_owner,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    had_login = _has_login_cookie(ydl.cookiejar)
+                    sent = {cookie.name: cookie.value for cookie in ydl.cookiejar}
+                    try:
+                        info = ydl.extract_info(url, download=False)
+                    except yt_dlp.utils.DownloadError as err:
+                        raise UnplayableMediaError(err) from err
+                    # YouTube clears LOGIN_INFO when it invalidates the session, which is how
+                    # yt-dlp detects rotated cookies
+                    if require_login and had_login and not _has_login_cookie(ydl.cookiejar):
+                        raise LoginFailed(
+                            "Your YouTube Music cookies have expired. "
+                            "Please reconfigure this provider with fresh cookies, "
+                            "and close the browser window you exported them from right away.",
+                            translation_key="cookies_expired",
+                            translation_owner=self.translation_owner,
+                        )
+                    format_selector = ydl.build_format_selector("m4a/bestaudio")
+                    stream_format: dict[str, Any] | None = next(
+                        format_selector({"formats": info["formats"]}), None
                     )
-                format_selector = ydl.build_format_selector("m4a/bestaudio")
-                stream_format: dict[str, Any] | None = next(
-                    format_selector({"formats": info["formats"]}), None
+                    if not stream_format:
+                        raise UnplayableMediaError("No stream formats found")
+                    if player_client == "web_music" and not self._stream_url_playable(
+                        ydl, stream_format
+                    ):
+                        raise UnplayableMediaError(
+                            "web_music returned a stream URL that YouTube rejects"
+                        )
+                    changed: dict[str, str] = {}
+                    if _has_login_cookie(ydl.cookiejar):
+                        # only what YouTube changed, so cookies another stream stored aren't undone
+                        changed = {
+                            cookie.name: cookie.value
+                            for cookie in ydl.cookiejar
+                            if cookie.domain.endswith("youtube.com")
+                            and sent.get(cookie.name) != cookie.value
+                        }
+                    return stream_format, changed
+
+            try:
+                return _try_extract("web_music")
+            except UnplayableMediaError as err:
+                self.logger.debug(
+                    "web_music stream failed for %s, falling back to tv_samsung: %s",
+                    item_id,
+                    err,
                 )
-                if not stream_format:
-                    raise UnplayableMediaError("No stream formats found")
-                changed: dict[str, str] = {}
-                if _has_login_cookie(ydl.cookiejar):
-                    # only what YouTube changed, so cookies another stream stored aren't undone
-                    changed = {
-                        cookie.name: cookie.value
-                        for cookie in ydl.cookiejar
-                        if cookie.domain.endswith("youtube.com")
-                        and sent.get(cookie.name) != cookie.value
-                    }
-                return stream_format, changed
+                return _try_extract("tv_samsung")
 
         stream_format, changed = await asyncio.to_thread(_extract_best_stream_url_format)
         self._store_cookies(changed)
         return stream_format
+
+    def _stream_url_playable(self, ydl: Any, stream_format: dict[str, Any]) -> bool:
+        """Fetch the first bytes so a URL YouTube rejects falls back before playback."""
+        http_downloader = importlib.import_module("yt_dlp.downloader.http")
+
+        class _ProbeAborted(BaseException):
+            pass
+
+        def _abort(status: dict[str, Any]) -> None:
+            if status.get("status") == "downloading":
+                raise _ProbeAborted
+
+        with tempfile.TemporaryDirectory(prefix="ma-ytmusic-probe-") as tmpdir:
+            target = str(Path(tmpdir) / "probe")
+            downloader = http_downloader.HttpFD(
+                ydl, {**ydl.params, "noprogress": True, "retries": 0}
+            )
+            downloader.add_progress_hook(_abort)
+            result = None
+            try:
+                result = downloader.download(target, stream_format)
+            except _ProbeAborted:
+                return True
+            except Exception as err:
+                self.logger.debug("Stream URL probe failed: %s", err)
+                return False
+        return bool(result and result[0])
 
     async def _start_episode_playback(self, video_id: str, position: int) -> EpisodePlayback:
         """Start tracking a playback of a podcast episode and announce it to YouTube."""
